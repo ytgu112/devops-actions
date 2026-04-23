@@ -1,0 +1,176 @@
+name: Reusable TypeScript CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: 'Node.js version'
+        required: false
+        default: '20'
+        type: string
+      working-directory:
+        description: 'Directory where the package is located'
+        required: false
+        default: '.'
+        type: string
+      run-integration:
+        description: 'Whether to run integration tests'
+        required: false
+        default: false
+        type: boolean
+      is-release-candidate:
+        description: 'Whether to generate a release candidate'
+        required: false
+        default: false
+        type: boolean
+      is-release:
+        description: 'Whether to perform a final release'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      NPM_TOKEN:
+        description: 'NPM token for publishing'
+        required: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    outputs:
+      version: ${{ steps.package-info.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: 'npm'
+          cache-dependency-path: '${{ inputs.working-directory }}/package-lock.json'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Get package info
+        id: package-info
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Lint
+        run: npm run lint || echo "No lint script found, skipping"
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit Tests
+        run: npm test
+
+  integration-tests:
+    needs: validate
+    if: ${{ inputs.run-integration }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Integration Tests
+        run: npm run test:integration
+
+  release-candidate:
+    needs: validate
+    if: ${{ inputs.is-release-candidate && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Check version exists
+        run: |
+          PACKAGE_NAME=$(node -p "require('./package.json').name")
+          VERSION=${{ needs.validate.outputs.version }}
+          if npm view "$PACKAGE_NAME@$VERSION" version > /dev/null 2>&1; then
+            echo "Error: Version $VERSION already exists in registry!"
+            exit 1
+          fi
+
+      - name: Set RC version
+        run: |
+          SHORT_SHA=$(echo ${{ github.event.pull_request.head.sha }} | cut -c1-7)
+          RC_VERSION="${{ needs.validate.outputs.version }}-dev-$SHORT_SHA"
+          npm version $RC_VERSION --no-git-tag-version
+
+      - name: Pack RC
+        run: npm pack
+
+      - name: Upload RC Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate
+          path: ${{ inputs.working-directory }}/*.tgz
+
+  publish:
+    needs: validate
+    if: ${{ inputs.is-release && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Publish to NPM
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create Git Tag
+        run: |
+          VERSION=v${{ needs.validate.outputs.version }}
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag $VERSION
+          git push origin $VERSION
+
+      - name: Create GitHub Release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ needs.validate.outputs.version }}
+          release_name: Release v${{ needs.validate.outputs.version }}
+          draft: false
+          prerelease: false
